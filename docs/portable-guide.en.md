@@ -35,7 +35,9 @@ The shared folder is not an installation directory. Windows permissions, network
 
 ## Working with vehicles and reports
 
-Use the vehicle list and detail views to manage vehicles, components, attachments and history. Enter a change reason where required. DOVE imports retain original workbook bytes; review the preview, vehicle association and optional controller updates before confirming. A report without a VIN requires an explicit association with an existing vehicle. Review conflicts before resolving them.
+Use the vehicle list and detail views to manage vehicles, components, attachments and history. Enter a change reason where required. DOVE imports retain original workbook bytes; check the vehicle association and the **Configuration changes** summary before confirming. Clear **Use report value** for each field whose current value you want to keep. If **Software identifier / version** or **Serial number** shows a placeholder such as `invalide` or `????`, its checkbox starts clear. Check it to copy the text exactly as shown, then verify the replacement in the summary before choosing **Confirm import**. Other fields keep their current value when the report contains a placeholder. Blank report values always keep the current value. Keeping every current value still saves the complete report. A report without a VIN requires an explicit association with an existing vehicle. Review conflicts before resolving them.
+
+In a Vehicles column filter, **Select all** beside **Reset** adds every search match to your selection. Leave the search empty to check every value across pages, including **(blank)** when present. Uncheck any exceptions and choose **Apply**. Applying all values or an empty checklist removes that column's restriction. Closing the filter without applying discards your edits.
 
 Pending offline changes remain local until synchronization succeeds. Pausing synchronization keeps pending changes queued; resume explicitly when ready. Team permissions and archived-record restrictions continue to apply.
 

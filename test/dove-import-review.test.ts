@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import type { BusinessRecord, Controller, DovePreview, DoveBatchSaveResult } from '../shared/business.js'
 import {
   applyBatchSaveResults, canRetainDoveRow, canReviewDoveRow, clearManualDoveBinding,
-  confirmationForReview, failedDoveReviewRow, initialReviewChoice, needsOlderDoveReview, reviewChoiceBlocked,
+  changeDoveSource, confirmationForReview, doveReviewFields, failedDoveReviewRow, initialReviewChoice,
+  needsOlderDoveReview, reviewChoiceBlocked, selectDoveFields,
 } from '../src/dove-import-review.js'
 
 const time = Date.parse('2026-10-21T12:00:00Z'), vin = 'TEST0000000000001'
@@ -26,8 +27,16 @@ const row = (value = preview()) => ({ uid: value.id, preview: value })
 
 test('manual review defaults to report-only while normal review preserves controller-import defaults', () => {
   const manual = preview(), normal = preview(false), before = structuredClone(manual)
-  assert.deepEqual(initialReviewChoice(manual), { reportOnly: true, allowOlder: false, selections: { VCU: 0, MCU: 1, 'BMS/MSB': 2 } })
-  assert.deepEqual(initialReviewChoice(normal), { reportOnly: false, allowOlder: false, selections: { VCU: 0, MCU: 1, 'BMS/MSB': 2 } })
+  const defaults = {
+    allowOlder: false, selections: { VCU: 0, MCU: 1, 'BMS/MSB': 2 },
+    fieldSelections: {
+      VCU: { controllerId: 'vcu', fields: ['network', 'software'] },
+      MCU: { controllerId: null, fields: ['network', 'software'] },
+      'BMS/MSB': { controllerId: 'bms', fields: ['network', 'software'] },
+    },
+  }
+  assert.deepEqual(initialReviewChoice(manual), { ...defaults, reportOnly: true })
+  assert.deepEqual(initialReviewChoice(normal), { ...defaults, reportOnly: false })
   assert.deepEqual(manual, before)
   const ambiguous = preview()
   ambiguous.parsed.controllers.push(controller('VCU', '3.0'))
@@ -94,14 +103,15 @@ test('normal final confirmation has no manual acknowledgment or binding token', 
 test('manual older-report permission follows final explicit controller opt-in, never report-only retention', () => {
   const current = row()
   current.preview.currentControllers[0].data.reportRecordedAt = '2026-10-21 12h00'
-  assert.equal(needsOlderDoveReview(current.preview), true)
   const reportOnly = { ...initialReviewChoice(current.preview), allowOlder: true }
+  assert.equal(needsOlderDoveReview(current.preview, reportOnly), false)
   assert.equal(confirmationForReview(current, reportOnly, time)?.allowOlder, false)
   const optIn = { ...reportOnly, reportOnly: false, allowOlder: false }
+  assert.equal(needsOlderDoveReview(current.preview, optIn), true)
   assert.equal(reviewChoiceBlocked(current, optIn, time), false)
   assert.equal(confirmationForReview(current, optIn, time)?.allowOlder, true)
   current.preview.currentControllers[0].data.reportRecordedAt = '2026-10-19 12h00'
-  assert.equal(needsOlderDoveReview(current.preview), false)
+  assert.equal(needsOlderDoveReview(current.preview, optIn), false)
   assert.equal(confirmationForReview(current, { ...optIn, allowOlder: true }, time)?.allowOlder, false)
 })
 
@@ -122,11 +132,102 @@ test('controller source conflicts and duplicate working controllers do not block
   let choice = initialReviewChoice(current.preview)
   assert.equal(reviewChoiceBlocked(current, choice, time), false)
   assert.equal(reviewChoiceBlocked(current, { ...choice, reportOnly: false }, time), true)
-  choice = { ...choice, reportOnly: false, selections: { ...choice.selections, VCU: 3 } }
+  choice = changeDoveSource(current.preview, { ...choice, reportOnly: false }, 'VCU', 3)
   assert.equal(reviewChoiceBlocked(current, choice, time), false)
   current.preview.currentControllers.push(record('duplicate-vcu', 'part', { category: 'controller', name: 'EVCU' }))
   assert.equal(reviewChoiceBlocked(current, choice, time), true)
   assert.equal(reviewChoiceBlocked(current, { ...choice, reportOnly: true }, time), false)
+})
+
+test('field review and confirmation agree on valid changed values, including new slots and kept exceptions', () => {
+  const file = preview(false)
+  Object.assign(file.currentControllers[0].data, { network: 'CAN', software: '1.0', functionalPart: '044', serial: '123', controllerType: 'Open ECU' })
+  Object.assign(file.parsed.controllers[0], { functionalPart: '0044', serial: '????', calibrationPart: 'invalide' })
+  const initial = initialReviewChoice(file)
+  const fields = doveReviewFields(file, initial, 'VCU')
+  assert.equal(fields.length, 11)
+  assert.deepEqual(fields.filter(item => item.useReport).map(item => item.field), ['functionalPart', 'software'])
+  assert.equal(fields.find(item => item.field === 'network')?.state, 'unchanged')
+  assert.equal(fields.find(item => item.field === 'serial')?.state, 'placeholder')
+  assert.equal(fields.find(item => item.field === 'calibrationPart')?.state, 'invalid')
+  const choice = selectDoveFields(initial, 'VCU', ['software'])
+  assert.equal(doveReviewFields(file, choice, 'VCU').find(item => item.field === 'functionalPart')?.useReport, false)
+  const changed = doveReviewFields(file, choice, 'VCU').filter(item => item.useReport)
+  assert.deepEqual(changed, [{ field: 'software', current: '1.0', incoming: '2.0', state: 'changed', useReport: true }])
+  const confirmation = confirmationForReview(row(file), choice, time)
+  assert.deepEqual(confirmation?.fieldSelections?.VCU, { controllerId: 'vcu', fields: ['software'] })
+  assert.deepEqual(confirmation?.fieldSelections?.MCU, { controllerId: null, fields: ['network', 'software'] })
+  assert.deepEqual(initial.fieldSelections.VCU?.fields, ['functionalPart', 'software'])
+})
+
+test('software and serial placeholders require an individual choice for the selected observation', () => {
+  const file = preview(false)
+  Object.assign(file.currentControllers[0].data, { software: '', serial: '1000370492529' })
+  Object.assign(file.parsed.controllers[0], { software: 'invalide', serial: '????', functionalPart: 'unknown' })
+  file.parsed.controllers.push({ ...file.parsed.controllers[0], serial: 'N/A' })
+  const original = changeDoveSource(file, initialReviewChoice(file), 'VCU', 0)
+  const selection = (choice: typeof original) => confirmationForReview(row(file), choice, time)?.fieldSelections?.VCU
+  const differences = doveReviewFields(file, original, 'VCU').filter(item => item.state === 'placeholder')
+  assert.deepEqual(differences.map(item => [item.field, item.current, item.incoming, item.useReport]), [
+    ['software', '', 'invalide', false], ['serial', '1000370492529', '????', false],
+  ])
+  assert.equal(selection(original)?.placeholderOverrides, undefined)
+  const both = selectDoveFields(original, 'VCU', ['software', 'serial'])
+  assert.deepEqual(selection(both), { controllerId: 'vcu', fields: ['software', 'serial'], placeholderOverrides: ['software', 'serial'] })
+  const onlySerial = selectDoveFields(both, 'VCU', ['serial'])
+  assert.deepEqual(selection(onlySerial)?.placeholderOverrides, ['serial'])
+  assert.equal(selection({ ...both, reportOnly: true }), undefined)
+  assert.equal(selection(changeDoveSource(file, both, 'VCU', 3))?.placeholderOverrides, undefined)
+  assert.equal(doveReviewFields(file, both, 'VCU').find(item => item.field === 'functionalPart')?.state, 'invalid')
+})
+
+test('blank and identical software or serial observations have no override', () => {
+  const file = preview(false)
+  Object.assign(file.currentControllers[0].data, { software: '1.0', serial: '????' })
+  Object.assign(file.parsed.controllers[0], { software: '  ', serial: '????' })
+  const choice = selectDoveFields(initialReviewChoice(file), 'VCU', ['software', 'serial'])
+  const fields = doveReviewFields(file, choice, 'VCU')
+  assert.equal(fields.find(item => item.field === 'software')?.state, 'invalid')
+  assert.equal(fields.find(item => item.field === 'serial')?.state, 'unchanged')
+  assert.deepEqual(confirmationForReview(row(file), choice, time)?.fieldSelections?.VCU, { controllerId: 'vcu', fields: [] })
+})
+
+test('changing a source resets only that controller, and rebinding starts a new review', () => {
+  const file = preview()
+  file.parsed.controllers.push({ ...controller('VCU', 'alternative'), description: 'bench version' })
+  let choice = initialReviewChoice(file)
+  assert.deepEqual(doveReviewFields(file, choice, 'VCU'), [])
+  choice = { ...choice, reportOnly: false }
+  choice = changeDoveSource(file, choice, 'VCU', 0)
+  choice = selectDoveFields(choice, 'VCU', [])
+  choice = selectDoveFields(choice, 'MCU', ['software'])
+  const switched = changeDoveSource(file, { ...choice, allowOlder: true }, 'VCU', 3)
+  assert.deepEqual(switched.fieldSelections.VCU?.fields, ['description', 'network', 'software'])
+  assert.deepEqual(switched.fieldSelections.MCU?.fields, ['software'])
+  assert.equal(switched.allowOlder, false)
+  const rebound = preview()
+  rebound.currentControllers[0] = record('rebound-vcu', 'part', { name: 'VCU', network: 'CAN' })
+  const fresh = initialReviewChoice(rebound)
+  assert.equal(fresh.reportOnly, true)
+  assert.deepEqual(fresh.fieldSelections.VCU, { controllerId: 'rebound-vcu', fields: ['software'] })
+})
+
+test('keeping every field stores the report alone; older acknowledgment follows only selected controller updates', () => {
+  const file = preview(false)
+  file.currentControllers[0].data.reportRecordedAt = '2026-10-21 12h00'
+  let choice = initialReviewChoice(file)
+  assert.equal(reviewChoiceBlocked(row(file), choice, time), true)
+  choice = selectDoveFields(choice, 'VCU', [])
+  assert.equal(needsOlderDoveReview(file, choice), false)
+  assert.equal(reviewChoiceBlocked(row(file), choice, time), false)
+  const partial = confirmationForReview(row(file), choice, time)
+  assert.equal(partial?.reportOnly, false)
+  assert.deepEqual(partial?.fieldSelections?.VCU, { controllerId: 'vcu', fields: [] })
+  choice = selectDoveFields(selectDoveFields(choice, 'MCU', []), 'BMS/MSB', [])
+  const kept = confirmationForReview(row(file), choice, time)
+  assert.equal(kept?.reportOnly, true)
+  assert.equal(kept?.fieldSelections, undefined)
+  assert.equal(kept?.allowOlder, false)
 })
 
 test('final confirmation excludes saved, expired, erroneous, and unbound reports', () => {

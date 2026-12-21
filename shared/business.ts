@@ -45,12 +45,17 @@ export const controllerFields = ['name', 'description', 'network', 'supplier', '
 // Manual classifications are not observations supplied by DOVE workbooks.
 export const controllerEditFields = ['name', 'controllerType', ...controllerFields.filter(field => field !== 'name')] as const
 export const configurationFields = ['description', 'supplier', 'serial', 'software', 'functionalPart', 'productPart', 'calibrationPart', 'calibrationVersion', 'network', 'flashingDate', 'productionDate'] as const
+export type ConfigurationField = typeof configurationFields[number]
+export type DovePlaceholderField = 'software' | 'serial'
 export function controllerSources(controllers: Controller[]) {
 	return controllers.map((controller, index) => ({ controller, index })).filter(({ controller, index }) => keyControllerName(controller.name) && !controllers.slice(0, index).some(previous => keyControllerName(previous.name) === keyControllerName(controller.name) && configurationFields.every(field => previous[field] === controller[field])))
 }
 export const controllerRecordId = (vehicleId: string, name: KeyControllerName) => `controller-${vehicleId}-${name.replace('/', '-')}`
 export function validControllerValue(value: unknown): value is string {
 	return typeof value === 'string' && Boolean(value.trim()) && !/^(?:invalid[e]?|n\/?a|n\.?d\.?|unknown|null|undefined|not available|not defined|[-\u2013\u2014?]+)$/i.test(value.trim())
+}
+export function isDoveImportPlaceholder(field: ConfigurationField, value: unknown): field is DovePlaceholderField {
+	return (field === 'software' || field === 'serial') && typeof value === 'string' && value.trim().length > 0 && !validControllerValue(value)
 }
 export function doveRecordedTime(value: unknown): number {
 	return Date.parse(String(value ?? '').trim().replace(/^(\d{4}-\d{2}-\d{2})[ T](\d{2})h(\d{2})$/, '$1T$2:$3:00'))
@@ -92,7 +97,16 @@ export function reportMatchesVehicle(report: BusinessRecord, vehicle: BusinessRe
 }
 export const DOVE_BATCH_LIMIT = 8
 export const DOVE_MAX_FILE_BYTES = 10 * 1024 * 1024
-export type DoveImportConfirmation = { confirmed: true; reportOnly?: boolean; selections?: Partial<Record<KeyControllerName, number>>; versions?: Partial<Record<KeyControllerName, number | null>>; allowOlder?: boolean; bindingToken?: string; manualVehicleConfirmed?: boolean }
+export type DoveImportConfirmation = {
+  confirmed: true
+  reportOnly?: boolean
+  selections?: Partial<Record<KeyControllerName, number>>
+  versions?: Partial<Record<KeyControllerName, number | null>>
+  fieldSelections?: Partial<Record<KeyControllerName, { fields: ConfigurationField[]; controllerId: string | null; placeholderOverrides?: DovePlaceholderField[] }>>
+  allowOlder?: boolean
+  bindingToken?: string
+  manualVehicleConfirmed?: boolean
+}
 export type DoveManualBinding = { vehicleId: string; vin: string; token: string }
 export type DovePreview = { id: string; filename: string; checksum: string; size: number; parsed: DoveData; expires: number; vehicle: BusinessRecord | null; currentControllers: BusinessRecord[]; match: 'matched' | 'unmatched' | 'ambiguous' | 'manual-required'; existingId: string | null; manualBinding?: DoveManualBinding }
 export type DoveBatchPreviewResult = { index: number; filename: string } & ({ preview: DovePreview; error?: never } | { preview?: never; error: string })

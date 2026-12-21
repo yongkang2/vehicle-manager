@@ -1,12 +1,13 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import { Alert, Button, Checkbox, Descriptions, Dropdown, Empty, Modal, Popover, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Upload } from 'antd'
+import { Alert, Button, Checkbox, Descriptions, Dropdown, Empty, Modal, Popover, Select, Space, Spin, Table, Tag, Tooltip, Upload } from 'antd'
 import type { UploadProps } from 'antd'
 import type { RcFile } from 'antd/es/upload/interface'
 import { Check, CircleHelp, Ellipsis, FileSpreadsheet, RefreshCw, Trash2, Upload as UploadIcon } from 'lucide-react'
-import { controllerFields, controllerSources, keyControllerName, keyControllerNames, validControllerValue, DOVE_BATCH_LIMIT, DOVE_MAX_FILE_BYTES } from '../shared/business'
+import { DOVE_BATCH_LIMIT, DOVE_MAX_FILE_BYTES } from '../shared/business'
 import type { BusinessRecord, DoveBatchPreviewResult, DoveBatchSaveResult, DovePreview } from '../shared/business'
 import { createWorkspaceScope } from './api'
-import { applyBatchSaveResults, canRetainDoveRow, canReviewDoveRow, clearManualDoveBinding, confirmationForReview, failedDoveReviewRow, initialReviewChoice, isDoveReviewRefreshError, needsOlderDoveReview, reviewChoiceBlocked } from './dove-import-review'
+import { applyBatchSaveResults, canRetainDoveRow, canReviewDoveRow, clearManualDoveBinding, confirmationForReview, failedDoveReviewRow, initialReviewChoice, isDoveReviewRefreshError, reviewChoiceBlocked } from './dove-import-review'
+import DoveControllerReview from './DoveControllerReview'
 import type { DoveReviewChoice, DoveReviewRow } from './dove-import-review'
 import { translateBusiness } from './business-i18n'
 import { errorText } from './i18n'
@@ -82,11 +83,20 @@ export default function DoveImport({ active, vehicles, language, disabled, onBus
   const confirmationBlocked = readyRows.some(row => reviewChoiceBlocked(row, choices[row.uid], clock))
   function reviewImport(candidates: ImportRow[], afterParsing = false) {
     if (!afterParsing && (disabled || operationRef.current)) return
-    const candidateIds = new Set(candidates.map(row => row.uid)), targets = rowsRef.current.filter(row => candidateIds.has(row.uid) && canReviewDoveRow(row, Date.now()))
+    const candidateIds = new Set(candidates.map(row => row.uid))
+    // Refreshing one stale workbook must preserve the other open files' decisions.
+    const retained = new Set(afterParsing ? reviewIdsRef.current.filter(uid => !candidateIds.has(uid)) : [])
+    const targets = rowsRef.current.filter(row => row.preview && (retained.has(row.uid) || (candidateIds.has(row.uid) && canReviewDoveRow(row, Date.now()))))
     reviewGeneration.current += 1; setClock(Date.now); setPreviewId(null); setPartialFailure(false)
     replaceReviewIds(targets.map(row => row.uid))
-    replaceChoices(Object.fromEntries(targets.map(row => [row.uid, initialReviewChoice(row.preview!)])))
-    replaceSelections(Object.fromEntries(targets.flatMap(row => row.preview?.manualBinding ? [[row.uid, { vehicleId: row.preview.manualBinding.vehicleId, expectedVin: row.preview.manualBinding.vin }]] : [])))
+    replaceChoices(Object.fromEntries(targets.map(row => [row.uid, retained.has(row.uid) ? choicesRef.current[row.uid] : initialReviewChoice(row.preview!)])))
+    const nextSelections: Record<string, VehicleSelection> = {}
+    for (const row of targets) {
+      const binding = row.preview?.manualBinding
+      if (retained.has(row.uid) && selectionsRef.current[row.uid]) nextSelections[row.uid] = selectionsRef.current[row.uid]
+      else if (binding) nextSelections[row.uid] = { vehicleId: binding.vehicleId, expectedVin: binding.vin }
+    }
+    replaceSelections(nextSelections)
     setReviewVehicles(vehicles.filter(vehicle => vehicle.kind === 'vehicle' && !vehicle.archived).map(vehicle => ({ ...vehicle, data: { ...vehicle.data } })))
   }
   function cancelReview() {
@@ -193,7 +203,6 @@ export default function DoveImport({ active, vehicles, language, disabled, onBus
     try { await onOpenReport(id, scope, controller.signal) } catch (error) { if (currentRequest(controller)) onError(error) }
     finally { finishOperation(controller) }
   }
-  function refreshFile(row: ImportRow) { if (disabled || operationRef.current) return; cancelReview(); void parse([row]) }
   const status = (row: ImportRow) => {
     if (activeIds.includes(row.uid)) return <Space><Spin size="small" /><span>{text(operation === 'parse' ? 'parsing' : operation === 'bind' ? 'bindingVehicle' : 'retaining')}</span></Space>
     if (row.savedId) return <Tag color="success">{text('retained')}</Tag>
@@ -232,9 +241,7 @@ export default function DoveImport({ active, vehicles, language, disabled, onBus
     ]} /></> : <Empty description={text('draft')} />}
     <Modal className="dove-single-review-modal" open={active && reviewRows.length > 0} title={text('confirmDoveImport')} width={1050} onCancel={cancelReview} footer={<div className="dove-import-review-footer"><div className="dove-import-review-counts" role="status"><span>{text('doveImportReadyCount')}: {importCount}</span><span>{text('doveImportPendingCount')}: {reviewRows.length - importCount}</span></div><Space><Button disabled={operation !== null && operation !== 'bind'} onClick={cancelReview}>{text('cancel')}</Button><Button type="primary" loading={operation === 'save'} disabled={locked || !readyRows.length || confirmationBlocked} onClick={() => void retain()}>{text('confirmDoveImport')} ({importCount})</Button></Space></div>} destroyOnHidden>
       <div className="dove-import-confirmation"><Alert type="info" showIcon title={text('doveImportFinalNotice')} />{partialFailure && <Alert type="warning" showIcon title={text('doveImportPartialFailure')} />}{reviewRows.map(row => {
-        const preview = row.preview!, choice = choices[row.uid] || initialReviewChoice(preview), manual = !preview.parsed.vin, bound = Boolean(preview.manualBinding), sources = controllerSources(preview.parsed.controllers)
-        const unresolved = keyControllerNames.filter(name => sources.filter(item => keyControllerName(item.controller.name) === name).length > 1 && choice.selections?.[name] === undefined)
-        const duplicate = keyControllerNames.some(name => preview.currentControllers.filter(part => keyControllerName(part.data.name) === name).length > 1)
+        const preview = row.preview!, choice = choices[row.uid] || initialReviewChoice(preview), manual = !preview.parsed.vin, bound = Boolean(preview.manualBinding)
         return <section className="dove-import-confirm-file" data-dove-row={row.uid} key={row.uid}><h3>{row.file.name}</h3>
           <Descriptions size="small" column={{ xs: 1, sm: 2 }} items={[{ key: 'vehicle', label: text('vehicle'), children: String(preview.vehicle?.data.name || '—') }, { key: 'vin', label: text('sourceVin'), children: <span className="mono">{preview.parsed.vin || '—'}</span> }, { key: 'date', label: text('recordedAt'), children: preview.parsed.recordedAt || '—' }, ...(preview.manualBinding ? [{ key: 'targetVin', label: text('manualVehicleTarget'), children: <span className="mono">{preview.manualBinding.vin}</span> }] : [])]} />
           {row.error && <Alert type="error" showIcon title={errorText(row.error, language)} />}
@@ -243,12 +250,10 @@ export default function DoveImport({ active, vehicles, language, disabled, onBus
             {!bound && vehicleSelections[row.uid] && preview.expires > clock && <Button size="small" disabled={locked} icon={<RefreshCw size={13} />} onClick={() => void selectVehicle(row.uid, vehicleSelections[row.uid], Date.now())}>{text('doveImportRetryBinding')}</Button>}
             {!bound && <p className="muted">{text('manualVehicleAssignmentPartialNotice')}</p>}
           </div>}
-          {row.error && isDoveReviewRefreshError(row.error) && (!manual || preview.expires <= clock) && <Button size="small" disabled={locked} icon={<RefreshCw size={13} />} onClick={() => refreshFile(row)}>{text('doveImportRetryFile')}</Button>}
+          {row.error && isDoveReviewRefreshError(row.error) && (!manual || preview.expires <= clock) && <Button size="small" disabled={locked} icon={<RefreshCw size={13} />} onClick={() => void parse([row])}>{text('doveImportRetryFile')}</Button>}
           <Checkbox checked={!choice.reportOnly} disabled={locked || (manual && !bound) || preview.expires <= clock} onChange={event => updateChoice(row.uid, { reportOnly: !event.target.checked })}>{text('importControllerConfiguration')}</Checkbox>
-          {!choice.reportOnly && <>{duplicate && <Alert type="warning" showIcon title={text('duplicateControllerRecords')} />}{unresolved.length > 0 && <Alert type="warning" showIcon title={text('controllerSourceConflict')} description={unresolved.join(', ')} />}
-            <Tabs items={keyControllerNames.map(name => { const observations = sources.filter(item => keyControllerName(item.controller.name) === name), selected = observations.find(item => item.index === choice.selections?.[name]), part = preview.currentControllers.find(record => keyControllerName(record.data.name) === name); return { key: name, label: name, children: !observations.length ? <Tag>{text('controllerNotReported')}</Tag> : <><Select className="dove-import-source" aria-label={`${text('source')} ${name}`} value={choice.selections?.[name]} placeholder={text('chooseControllerSource')} disabled={locked || observations.length === 1} onChange={index => updateChoice(row.uid, { selections: { ...choice.selections, [name]: index } })} options={observations.map(({ controller, index }) => ({ value: index, label: `${controller.name} · ${controller.network} · ${controller.serial || '—'} · ${controller.software || '—'} · #${index + 1}` }))} />{selected && <Table rowKey="field" size="small" pagination={false} scroll={{ x: 600 }} dataSource={controllerFields.map(field => ({ field, before: field === 'name' ? name : part?.data[field], after: field === 'name' ? name : selected.controller[field] }))} columns={[{ title: text('name'), width: 180, render: (_, item) => text(item.field) }, { title: text('currentValue'), width: 200, render: (_, item) => <span className="preserve-text">{String(item.before || '—')}</span> }, { title: text('reportValue'), width: 220, render: (_, item) => <span className="preserve-text">{String(item.after || '—')}{item.field !== 'name' && !validControllerValue(item.after) && <Tag>{text('keepCurrentValue')}</Tag>}</span> }]} />}</> } })} />
-            {needsOlderDoveReview(preview) && <Alert type="warning" showIcon title={text('olderReport')} description={manual ? text('manualOlderFinalNotice') : <Checkbox checked={choice.allowOlder} disabled={locked} onChange={event => updateChoice(row.uid, { allowOlder: event.target.checked })}>{text('confirmOlderReport')}</Checkbox>} />}
-          </>}
+          {choice.reportOnly ? <p role="status" className="muted">{text('doveNoUpdates')}</p> :
+            <DoveControllerReview preview={preview} choice={choice} language={language} disabled={locked || preview.expires <= clock || Boolean(row.error && isDoveReviewRefreshError(row.error))} onChange={update => updateChoice(row.uid, update)} />}
           {preview.expires <= clock && <Alert type="warning" title={text('previewExpired')} />}
         </section>
       })}</div>

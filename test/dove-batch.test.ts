@@ -143,6 +143,36 @@ test('DOVE batch retention rechecks vehicle VIN and local draft ownership for ea
   } finally { await client.close() }
 })
 
+test('selective import retains complete originals, applies reviewed fields once, and leaves a stale same-slot draft pending', async () => {
+  const client = await fixture(), { request } = client
+  try {
+    const car = await createVehicle(request)
+    const part = (await request('/business/records', 'POST', { kind: 'part', vehicleId: car.id, data: { name: 'VCU', category: 'controller', controllerType: 'Open ECU', software: '1.0', supplier: 'Keep supplier' }, reason: 'Existing controller' })).data as BusinessRecord
+    const first = await workbook(vin, '2.0'), second = await workbook(vin, '3.0')
+    const uploaded = await request('/business/dove/preview-batch', 'POST', upload([{ name: 'first.xlsx', bytes: first }, { name: 'second.xlsx', bytes: second }]))
+    const drafts = (uploaded.data as DoveBatchPreviewResult[]).map(row => row.preview!.id)
+    const choice = { confirmed: true, selections: { VCU: 0 }, versions: { VCU: part.version }, fieldSelections: { VCU: { controllerId: part.id, fields: ['software'] } } }
+    const saved = await request('/business/dove/save-batch', 'POST', { draftIds: drafts, confirmations: Object.fromEntries(drafts.map(id => [id, choice])) })
+    const [accepted, stale] = saved.data as DoveBatchSaveResult[]
+    assert.equal(stale.error, 'VERSION_CONFLICT')
+    const report = accepted.record!
+    assert.deepEqual((await request(`/business/files/${report.id}`)).data, first)
+    assert.equal(uploaded.data[0].preview.parsed.controllers[0].supplier, 'Supplier')
+    assert.deepEqual(report.data.parsed, uploaded.data[0].preview.parsed)
+    const updated = client.business.get(part.id)
+    assert.deepEqual(updated.data, { ...part.data, software: '2.0', sourceName: 'EVCU', reportId: report.id, reportRecordedAt: report.data.recordedAt })
+    assert.equal(updated.version, part.version + 1)
+    assert.deepEqual(client.business.list('report').map(record => record.id), [report.id])
+    const partChanges = client.business.history(car.id).filter(change => change.recordId === part.id)
+
+    const kept = await request('/business/dove/save', 'POST', { draftId: drafts[1], confirmation: { confirmed: true, fieldSelections: {} } })
+    assert.equal(kept.data.kind, 'report')
+    assert.deepEqual((await request(`/business/files/${kept.data.id}`)).data, second)
+    assert.deepEqual(client.business.get(part.id), updated)
+    assert.deepEqual(client.business.history(car.id).filter(change => change.recordId === part.id), partChanges)
+  } finally { await client.close() }
+})
+
 test('DOVE batch accepts eight live drafts, rejects nine files, and validates retention selections', async () => {
   const client = await fixture(), { request } = client
   try {
