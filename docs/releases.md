@@ -8,6 +8,12 @@ Review English wording before committing, opening a PR or publishing. Future pac
 
 最新正式版本以 [GitHub Latest](https://github.com/yongkang2/vehicle-manager/releases/latest) 为准。本地源码可能是尚未发布的开发版本，不能据此断言线上最新版。
 
+## Release evidence and recovery
+
+Compare the latest official GitHub release, remote tags and their source commits with the local version and intended package. Report all three versions, any differences, source SHA, artifact SHA-256 and verification scope. A stable release must exceed the latest stable version and meet the team's effective client minimum. Record any unconfirmed deployment prerequisites. Mark previews explicitly and keep them out of Latest.
+
+Correct editable release descriptions in English and mark deprecated releases. Preserve historical commits, tags and ZIPs. Obtain separate authorization before any irreversible historical cleanup.
+
 ## Version increments
 
 Use a patch increment for fixes and small compatible features, a minor increment for larger compatible feature updates, and a major increment for incompatible changes. This policy was confirmed on 2026-11-12; attachment preview ships as 1.9.1.
