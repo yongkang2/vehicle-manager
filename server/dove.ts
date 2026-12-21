@@ -4,11 +4,24 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { AppError } from './team.js'
 import { Business, checksum, now } from './business.js'
-import { configurationFields, controllerRecordId, controllerSources, doveRecordedTime, keyControllerName, keyControllerNames, reportAssociationVin, validControllerValue, DOVE_BATCH_LIMIT, DOVE_MAX_FILE_BYTES } from '../shared/business.js'
-import type { Actor, BusinessRecord, DoveData, DoveImportConfirmation, DoveManualBinding, DovePreview, ReportData } from '../shared/business.js'
+import { configurationFields, controllerRecordId, controllerSources, doveRecordedTime, isDoveImportPlaceholder, keyControllerName, keyControllerNames, reportAssociationVin, validControllerValue, DOVE_BATCH_LIMIT, DOVE_MAX_FILE_BYTES } from '../shared/business.js'
+import type { Actor, BusinessRecord, ConfigurationField, DoveData, DoveImportConfirmation, DoveManualBinding, DovePreview, ReportData } from '../shared/business.js'
 
 type Draft = { id: string; owner: string; filename: string; bytes: Buffer; parsed: DoveData; checksum: string; expires: number; vehicleId: string | null; manualBinding?: DoveManualBinding }
 export type Preview = DovePreview
+
+function validateFieldSelections(choices: NonNullable<DoveImportConfirmation['fieldSelections']>) {
+  if (!choices || typeof choices !== 'object' || Array.isArray(choices)) throw new AppError('INVALID_INPUT')
+  for (const [name, choice] of Object.entries(choices)) {
+    if (!(keyControllerNames as readonly string[]).includes(name) || !choice || typeof choice !== 'object' || Array.isArray(choice)) throw new AppError('INVALID_INPUT')
+    if (choice.controllerId !== null && (typeof choice.controllerId !== 'string' || !choice.controllerId.trim())) throw new AppError('INVALID_INPUT')
+    if (!Array.isArray(choice.fields) || choice.fields.length > configurationFields.length || new Set(choice.fields).size !== choice.fields.length || choice.fields.some(field => !configurationFields.includes(field))) throw new AppError('INVALID_INPUT')
+    const overrides = choice.placeholderOverrides
+    if (overrides !== undefined && (!Array.isArray(overrides) || overrides.length > 2 || new Set(overrides).size !== overrides.length
+      || overrides.some(field => (field !== 'software' && field !== 'serial') || !choice.fields.includes(field)))) throw new AppError('INVALID_INPUT')
+  }
+}
+
 function parseIsolated(bytes: Buffer): Promise<DoveData> {
   return new Promise((resolve, reject) => {
     const compiled = fileURLToPath(new URL('./dove-worker.js', import.meta.url))
@@ -101,6 +114,8 @@ export class DoveService {
     if (!preview.vehicle) throw new AppError(manual ? 'VEHICLE_SELECTION_CHANGED' : 'VIN_NOT_MATCHED', 409)
     if (confirmation?.confirmed !== true) throw new AppError('IMPORT_CONFIRMATION_REQUIRED', 409)
     if (manual && confirmation.manualVehicleConfirmed !== true) throw new AppError('MANUAL_VEHICLE_CONFIRMATION_REQUIRED', 409)
+    const fieldSelections = confirmation.fieldSelections
+    if (fieldSelections !== undefined) validateFieldSelections(fieldSelections)
     const targetId = preview.vehicle.id, effectiveVin = binding?.vin || draft.parsed.vin
     const assertExisting = (current: Preview) => {
       if (current.existingId && reportAssociationVin(this.business.get(current.existingId)) !== effectiveVin) throw new AppError('REPORT_VIN_MISMATCH', 409)
@@ -123,21 +138,33 @@ export class DoveService {
       report = current.existingId ? this.business.get(current.existingId) : this.business.write({ id: `report-${current.vehicle!.id}-${draft.checksum}`, kind: 'report', vehicleId: current.vehicle!.id, data: { ...data }, actor: author, reason: manual ? 'DOVE retained after explicit manual vehicle association' : 'DOVE retained after VIN verification and manual confirmation', internal: true })
       if (report.vehicleId !== current.vehicle!.id) throw new AppError('REPORT_VIN_MISMATCH', 409)
       if (manual ? confirmation.reportOnly !== false : confirmation.reportOnly === true) return
+      if (fieldSelections && Object.values(fieldSelections).every(choice => !choice.fields.length)) return
       if (report.archived) throw new AppError('RECORD_ARCHIVED', 409)
       const sources = controllerSources(draft.parsed.controllers)
+      const currentParts = this.business.list('part', targetId).filter(part => !part.archived && part.data.category === 'controller')
       for (const name of keyControllerNames) {
+        const choice = fieldSelections?.[name]
+        if (fieldSelections && !choice?.fields.length) continue
         const observations = sources.filter(item => keyControllerName(item.controller.name) === name)
-        if (!observations.length) continue
+        if (!observations.length && !choice) continue
         const selected = confirmation.selections?.[name]
-        const observation = selected === undefined && observations.length === 1 ? observations[0] : observations.find(item => Number.isInteger(selected) && item.index === selected)
+        const observation = !choice && selected === undefined && observations.length === 1 ? observations[0] : observations.find(item => Number.isInteger(selected) && item.index === selected)
         if (!observation) throw new AppError('IMPORT_SOURCE_REQUIRED', 409)
-        const matches = this.business.list('part', current.vehicle!.id).filter(part => !part.archived && part.data.category === 'controller' && keyControllerName(part.data.name) === name)
+        const matches = currentParts.filter(part => keyControllerName(part.data.name) === name)
         if (matches.length > 1) throw new AppError('CONTROLLER_EXISTS', 409)
         const controller = observation.controller, part = matches[0]
-        if ((manual && !Object.hasOwn(confirmation.versions || {}, name)) || (confirmation.versions && confirmation.versions[name] !== (part?.version ?? null))) throw new AppError('VERSION_CONFLICT', 409)
+        if (choice && choice.controllerId !== (part?.id ?? null)) throw new AppError('VERSION_CONFLICT', 409)
+        if ((choice || manual || confirmation.versions) && confirmation.versions?.[name] !== (part?.version ?? null)) throw new AppError('VERSION_CONFLICT', 409)
+        const fields = choice?.fields ?? configurationFields.filter(field => validControllerValue(controller[field]))
+        if (choice) {
+          const overrides = new Set<ConfigurationField>(choice.placeholderOverrides)
+          const accepted = fields.every(field => overrides.has(field) ? isDoveImportPlaceholder(field, controller[field]) : validControllerValue(controller[field]))
+          if (!accepted) throw new AppError('INVALID_COMPONENT_MATCH', 409)
+        }
+        const changed = fields.some(field => part?.data[field] !== controller[field])
+        if (choice && !changed) continue
         if (part && doveRecordedTime(draft.parsed.recordedAt) < doveRecordedTime(part.data.reportRecordedAt) && confirmation.allowOlder !== true) throw new AppError('OLDER_REPORT_CONFIRMATION_REQUIRED', 409)
-        const fields = configurationFields.filter(field => validControllerValue(controller[field]))
-        if (!fields.length || (part && fields.every(field => part.data[field] === controller[field]))) continue
+        if (!changed) continue
         const values = { ...part?.data, name, category: 'controller', sourceName: controller.name, reportId: report.id, reportRecordedAt: draft.parsed.recordedAt }
         const data = { ...values, ...Object.fromEntries(fields.map(field => [field, controller[field]])) }
         this.business.write({ id: part?.id || controllerRecordId(current.vehicle!.id, name), version: part?.version, kind: 'part', vehicleId: current.vehicle!.id, data, actor: author, sourceId: report.id, reason: 'Controller data confirmed during DOVE import' })

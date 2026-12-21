@@ -724,6 +724,32 @@
     margin-top: 18px
 }
 
+.dove-change-summary {
+    margin-block: 16px;
+    min-width: 0
+}
+
+.dove-change-summary summary {
+    cursor: pointer;
+    font-weight: 600
+}
+
+.dove-change-summary summary:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px
+}
+
+.dove-change-summary summary span {
+    display: inline-block;
+    margin-inline-start: 8px;
+    font-weight: 400;
+    color: var(--muted)
+}
+
+.dove-change-summary h4 {
+    margin: 12px 0 6px
+}
+
 .dove-import-confirm-file .ant-alert {
     margin: 12px 0
 }

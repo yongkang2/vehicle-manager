@@ -163,6 +163,91 @@ test('manual controller import is an explicit opt-in with fresh reviewed version
   } finally { await context.close() }
 })
 
+test('selective manual import validates each field, source and target before creating a partial controller', async () => {
+  const context = await fixture()
+  try {
+    const car = context.create(), bytes = await workbook('', undefined, 'invalide')
+    const draft = await context.service.preview(bytes, 'fields.xlsx', context.actor.id)
+    const bound = context.service.bind(draft.id, context.actor.id, car.id, vin)
+    const choice = context.confirmation(bound, { reportOnly: false, selections: { VCU: 0 }, versions: { VCU: null }, fieldSelections: { VCU: { fields: ['serial'], controllerId: null } } })
+    const save = (extra: Partial<DoveImportConfirmation>) => context.service.save(bound.id, context.actor.id, context.actor, { ...choice, ...extra })
+    const before = context.count()
+    for (const malformed of [null, [], { OTHER: { controllerId: null, fields: ['supplier'] } }, { VCU: { fields: ['serial'] } }, { VCU: { controllerId: null, fields: 'serial' } }, { VCU: { controllerId: null, fields: ['serial', 'serial'] } }, { VCU: { controllerId: null, fields: ['controllerType'] } }]) {
+      await assert.rejects(save({ fieldSelections: malformed as DoveImportConfirmation['fieldSelections'] }), { code: 'INVALID_INPUT' })
+    }
+    await assert.rejects(save({ selections: {} }), { code: 'IMPORT_SOURCE_REQUIRED' })
+    await assert.rejects(save({ selections: { VCU: 7 } }), { code: 'IMPORT_SOURCE_REQUIRED' })
+    await assert.rejects(save({ versions: {} }), { code: 'VERSION_CONFLICT' })
+    await assert.rejects(save({ fieldSelections: { VCU: { fields: ['serial'], controllerId: 'replaced' } } }), { code: 'VERSION_CONFLICT' })
+    await assert.rejects(save({ fieldSelections: { VCU: { fields: ['software'], controllerId: null } } }), { code: 'INVALID_COMPONENT_MATCH' })
+    assert.deepEqual(context.count(), before)
+
+    const report = await save({})
+    const [controller] = context.business.list('part', car.id)
+    assert.equal(controller.data.serial, '000123')
+    assert.equal(controller.data.software, '')
+    assert.equal(controller.data.supplier, '')
+    assert.equal(controller.data.reportId, report.id)
+    const repeat = await context.service.preview(bytes, 'repeat.xlsx', context.actor.id)
+    const rebound = context.service.bind(repeat.id, context.actor.id, car.id, vin)
+    const after = context.count()
+    await context.service.save(rebound.id, context.actor.id, context.actor, context.confirmation(rebound, { reportOnly: false, selections: { VCU: 0 }, versions: { VCU: controller.version }, fieldSelections: { VCU: { controllerId: controller.id, fields: ['serial'] } } }))
+    assert.deepEqual(context.count(), after)
+    assert.deepEqual(context.business.get(controller.id), controller)
+  } finally { await context.close() }
+})
+
+test('DOVE software and serial placeholders require separate per-field opt-ins', async () => {
+  const context = await fixture()
+  try {
+    const { actor, business, service } = context, car = context.create()
+    const part = business.write({ kind: 'part', vehicleId: car.id, data: { name: 'VCU', category: 'controller', software: 'SW-1', serial: '000123', supplier: 'Current supplier' }, actor, reason: 'Install VCU' })
+    const bytes = await workbook(vin, book => {
+      const sheet = book.getWorksheet('Identification')!
+      sheet.getCell('N3').value = '????'
+      sheet.getCell('D3').value = 'Unknown'
+    }, 'Invalide')
+    const preview = () => service.preview(bytes, 'placeholders.xlsx', actor.id)
+    const ordinary = await preview()
+    const report = await service.save(ordinary.id, actor.id, actor, { confirmed: true })
+    const current = business.get(part.id)
+    assert.equal(current.data.software, 'SW-1')
+    assert.equal(current.data.serial, '000123')
+    assert.equal(current.data.supplier, 'Current supplier')
+    const reviewed = await preview()
+    const save = (choice: NonNullable<DoveImportConfirmation['fieldSelections']>['VCU']) => service.save(reviewed.id, actor.id, actor, {
+      confirmed: true, selections: { VCU: 0 }, versions: { VCU: current.version }, fieldSelections: { VCU: choice },
+    })
+    const before = context.count()
+    await assert.rejects(save({ controllerId: part.id, fields: ['software', 'serial'], placeholderOverrides: ['software'] }), { code: 'INVALID_COMPONENT_MATCH' })
+    await assert.rejects(save({ controllerId: part.id, fields: ['software'], placeholderOverrides: ['serial'] }), { code: 'INVALID_INPUT' })
+    await assert.rejects(save({ controllerId: part.id, fields: ['supplier'], placeholderOverrides: ['supplier' as 'serial'] }), { code: 'INVALID_INPUT' })
+    assert.deepEqual(context.count(), before)
+    await save({ controllerId: part.id, fields: ['serial'], placeholderOverrides: ['serial'] })
+    const serialOnly = business.get(part.id)
+    assert.deepEqual(serialOnly.data, { ...current.data, serial: '????' })
+    assert.equal(serialOnly.version, current.version + 1)
+
+    const next = await preview()
+    await service.save(next.id, actor.id, actor, {
+      confirmed: true, selections: { VCU: 0 }, versions: { VCU: serialOnly.version },
+      fieldSelections: { VCU: { controllerId: part.id, fields: ['software'], placeholderOverrides: ['software'] } },
+    })
+    assert.deepEqual(business.get(part.id).data, { ...serialOnly.data, software: 'Invalide' })
+    const history = business.history(car.id).filter(change => change.recordId === part.id && change.sourceId === report.id)
+    assert.ok(history.some(change => change.before?.serial === '000123' && change.after.serial === '????'))
+    assert.ok(history.some(change => change.before?.software === 'SW-1' && change.after.software === 'Invalide'))
+
+    const blank = await service.preview(await workbook(vin, book => { book.getWorksheet('Identification')!.getCell('N3').value = '  ' }), 'blank.xlsx', actor.id)
+    const previous = business.get(part.id)
+    await assert.rejects(service.save(blank.id, actor.id, actor, {
+      confirmed: true, selections: { VCU: 0 }, versions: { VCU: previous.version },
+      fieldSelections: { VCU: { controllerId: part.id, fields: ['serial'], placeholderOverrides: ['serial'] } },
+    }), { code: 'INVALID_COMPONENT_MATCH' })
+    assert.deepEqual(business.get(part.id), previous)
+  } finally { await context.close() }
+})
+
 test('repeat manual imports deduplicate by vehicle UUID and checksum without changing the original association', async () => {
   const context = await fixture()
   try {
